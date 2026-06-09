@@ -1,0 +1,102 @@
+name: Build Syntra DMG
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+
+jobs:
+  build:
+    name: Build arm64 DMG (macOS 12.5+)
+    runs-on: macos-14        # Apple Silicon runner — native arm64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          XCODE_PATH=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          sudo xcode-select -s "$XCODE_PATH/Contents/Developer"
+          xcodebuild -version
+
+      - name: Install tools
+        run: brew install create-dmg xcbeautify
+
+      # ── Archive (correct action for a distributable macOS .app) ──────────
+      - name: Archive app
+        run: |
+          set -euo pipefail
+          xcodebuild archive \
+            -project 10x-macos.xcodeproj \
+            -scheme 10x-macos \
+            -configuration Release \
+            -destination "generic/platform=macOS" \
+            -archivePath "$RUNNER_TEMP/Syntra.xcarchive" \
+            MACOSX_DEPLOYMENT_TARGET=12.5 \
+            ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            2>&1 | xcbeautify
+
+      - name: Locate .app inside archive
+        run: |
+          APP=$(find "$RUNNER_TEMP/Syntra.xcarchive/Products" -name "*.app" | head -1)
+          if [ -z "$APP" ]; then
+            echo "ERROR: .app not found inside archive"
+            find "$RUNNER_TEMP/Syntra.xcarchive" -name "*.app"
+            exit 1
+          fi
+          echo "APP=$APP" >> "$GITHUB_ENV"
+          echo "Found: $APP"
+
+      - name: Ad-hoc sign the app
+        run: codesign --force --deep --sign - "$APP"
+
+      - name: Set version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VER="${GITHUB_REF#refs/tags/}"
+          else
+            VER="$(date +%Y%m%d-%H%M)"
+          fi
+          echo "VERSION=$VER" >> "$GITHUB_ENV"
+
+      - name: Create DMG
+        run: |
+          APP_NAME=$(basename "$APP")
+          RELEASE_DIR=$(dirname "$APP")
+          DMG="$RUNNER_TEMP/Syntra-${VERSION}-arm64.dmg"
+
+          create-dmg \
+            --volname "Syntra" \
+            --window-pos 200 120 \
+            --window-size 600 420 \
+            --icon-size 100 \
+            --icon "$APP_NAME" 170 200 \
+            --hide-extension "$APP_NAME" \
+            --app-drop-link 430 200 \
+            --no-internet-enable \
+            "$DMG" \
+            "$RELEASE_DIR/"
+
+          echo "DMG=$DMG"                             >> "$GITHUB_ENV"
+          echo "DMG_NAME=Syntra-${VERSION}-arm64.dmg" >> "$GITHUB_ENV"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.DMG_NAME }}
+          path: ${{ env.DMG }}
+          retention-days: 30
+
+      - name: Create GitHub Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.DMG }}
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
